@@ -19,6 +19,7 @@
 
 import argparse
 import glob
+import gzip
 import json
 import sys
 from datetime import datetime, timezone
@@ -38,12 +39,28 @@ _MARKERS = {
 }
 
 
+def resolve_evidence_path(path: Path) -> Path:
+    if path.exists():
+        return path
+    compressed = path.with_name(path.name + ".gz")
+    return compressed if compressed.exists() else path
+
+
+def read_evidence_text(path: Path) -> str:
+    path = resolve_evidence_path(path)
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
 def parse_log_events(path: Path):
     events = {}
     trials = []
+    path = resolve_evidence_path(path)
     if not path.exists():
         return events, trials
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_evidence_text(path).splitlines():
         stamp, _, rest = line.partition(" ")
         try:
             t = datetime.fromisoformat(stamp).timestamp()
@@ -76,7 +93,8 @@ def main() -> int:
     results_files = sorted(glob.glob(str(arm_dir / "results" / "results-*.json")))
 
     rows = []
-    for line in samples_path.read_text(encoding="utf-8").splitlines():
+    samples_path = resolve_evidence_path(samples_path)
+    for line in read_evidence_text(samples_path).splitlines():
         try:
             rows.append(json.loads(line))
         except json.JSONDecodeError:

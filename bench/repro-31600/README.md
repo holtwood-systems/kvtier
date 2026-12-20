@@ -63,6 +63,15 @@ python3 validate_results.py results/results-<UTC>.json
 审计器会重新核对服务边界、W/E/R/P 阶段数量、L2/冷路径命中条件、配对 TTFT 比值和
 Prometheus counter 增量。`failed` 结果仍可保留原始错误，但审计命令会以非零状态退出。
 
+### 证据归档格式
+
+`evidence/` 中不小于 64 KiB 的冻结 `.log/.jsonl/.out/.err` 输出在归档时
+以同名 `.gz` 保存；文档产物清单使用逻辑 artifact 名时可以省略 `.gz`。
+审计对象始终是解压后的 payload，可用 `zcat`/`zgrep` 查看；
+`evidence/SHA256SUMS` 记录压缩 artifact 的 SHA-256，在 `evidence/`
+目录内执行 `sha256sum -c SHA256SUMS` 可核验完整性。
+`repro-main-dualarm` 的离线判定与 V1 绘图工具会透明读取 plain 或 gzip 证据。
+
 仓库根目录的 `make test` 运行所有离线测试，不启动服务，也不会写入 Python 字节码。
 
 建议从明确的 SGLang commit 构建环境，并把 commit、镜像、GPU 型号和启动命令与

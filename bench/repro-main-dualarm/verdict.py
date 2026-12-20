@@ -16,6 +16,7 @@ bench/repro-31600/evidence/2026-11-20-main-dualarm），每臂子目录含：
 
 import argparse
 import glob
+import gzip
 import json
 import math
 import re
@@ -43,6 +44,21 @@ DEVICE_CAPACITY = 358532
 UNFULFILLED_PREFIX = 'sglang:storage_prefetch_unfulfilled_tokens_total{reason="'
 
 
+def resolve_evidence_path(path: Path) -> Path:
+    if path.exists():
+        return path
+    compressed = path.with_name(path.name + ".gz")
+    return compressed if compressed.exists() else path
+
+
+def read_evidence_text(path: Path) -> str:
+    path = resolve_evidence_path(path)
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
 def load_latest_results(evidir: Path):
     files = sorted(glob.glob(str(evidir / "results" / "results-*.json")))
     if not files:
@@ -51,19 +67,19 @@ def load_latest_results(evidir: Path):
 
 
 def parse_host_pool_tokens(evidir: Path, arm: str):
-    path = evidir / "host-pool-log.txt"
+    path = resolve_evidence_path(evidir / "host-pool-log.txt")
     if not path.exists():
         return None
-    text = path.read_text(encoding="utf-8")
+    text = read_evidence_text(path)
     match = re.search(r"hierarchical KV host pool: (\d+) tokens", text)
     return int(match.group(1)) if match else None
 
 
 def parse_m_start_epoch(evidir: Path, arm: str):
-    path = evidir / f"workload-{arm}.log"
+    path = resolve_evidence_path(evidir / f"workload-{arm}.log")
     if not path.exists():
         return None
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_evidence_text(path).splitlines():
         if "== M" in line:
             stamp = line.split(" ", 1)[0]
             try:
@@ -74,10 +90,11 @@ def parse_m_start_epoch(evidir: Path, arm: str):
 
 
 def host_used_at(samples_path: Path, m_start: float):
+    samples_path = resolve_evidence_path(samples_path)
     if not samples_path.exists() or m_start is None:
         return None
     best = None
-    for line in samples_path.read_text(encoding="utf-8").splitlines():
+    for line in read_evidence_text(samples_path).splitlines():
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
