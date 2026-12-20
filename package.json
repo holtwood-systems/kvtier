@@ -1,8 +1,6 @@
 {
   "private": true,
   "scripts": {
-    "verify-notes": "node scripts/verify-notes.mjs",
-    "init-board": "npx tsx scripts/build-board.ts --init board.html '工程决策看板'",
-    "bundle-board": "npx tsx scripts/build-board.ts --bundle .agents/notes demo.html '工程决策看板'"
+    "verify-notes": "node scripts/verify-notes.mjs"
   }
 }
