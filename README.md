@@ -28,6 +28,7 @@ kvtier 是一个围绕 LLM 推理 KV cache 分层存储的研究仓库，主要�
 ## 仓库结构
 
 - `bench/repro-31600/`：单卡 HiCache 微基准、客户端、离线测试和结果审计器
+- `bench/repro-49221/` 提供分相位负载、逐请求审计和离线测试
 - `bench/repro-31600/evidence/`：已归档结果包，包括失败和负结果
 - `docs/`：SGLang/vLLM 架构分析、HiCache 数据流和 issue 工作记录
 - `patches/`：按上游 commit 绑定的本地补丁
@@ -44,11 +45,15 @@ kvtier 是一个围绕 LLM 推理 KV cache 分层存储的研究仓库，主要�
 make test
 ```
 
-审计结果包：
+根据结果包格式选择审计命令，将 `RESULT` 替换为已有文件路径。
 
 ```bash
-make audit RESULT=results/results-<UTC>.json
+make audit RESULT="bench/repro-31600/results/results-<UTC>.json"
+make audit-49221 RESULT="bench/repro-49221/results/results-<UTC>.json"
 ```
+
+#49221 审计成功时输出单次相位统计。归因前请核对 `limitations` 和
+[复测条件](PLAN.md)。需要区分实验失败和记录损坏时，直接运行 Python 审计器。
 
 真实 GPU 实验需要准备匹配的 SGLang 源码、模型和 GPU 环境。客户端依赖、启动方式、L3 对照臂和结果解释见 [`bench/repro-31600/README.md`](bench/repro-31600/README.md)。
 

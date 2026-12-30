@@ -23,7 +23,7 @@ storage_dir_snapshot / backup drain 收敛轮询。
 
 import argparse
 import importlib.util
-import json
+import math
 import platform
 import socket
 import statistics
@@ -31,6 +31,7 @@ import sys
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -54,15 +55,16 @@ class AdminAwareClient(SGLangClient):
 
     admin_key: str | None = None
 
+    @property
+    def admin_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.admin_key}"} if self.admin_key else {}
+
     def flush_cache(self) -> None:
-        headers = (
-            {"Authorization": f"Bearer {self.admin_key}"} if self.admin_key else {}
-        )
         response = self.session.post(
             f"{self.base_url}/flush_cache",
             params={"timeout": 30},
             timeout=40,
-            headers=headers,
+            headers=self.admin_headers,
         )
         response.raise_for_status()
 
@@ -180,6 +182,15 @@ def parse_args() -> argparse.Namespace:
 def validate_args(args: argparse.Namespace) -> None:
     if args.requests <= 0 or args.prefix_tokens <= 0 or args.max_new_tokens <= 0:
         raise ValueError("requests/prefix-tokens/max-new-tokens 必须为正")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise ValueError("--timeout 必须为正有限数值")
+    if not all(math.isfinite(t) and t >= 0 for t in (args.drain_timeout, args.pre_flush_sleep)):
+        raise ValueError("drain-timeout/pre-flush-sleep 必须为非负有限数值")
+    start, end = args.profile_start_phase, args.profile_end_phase
+    if start is not None or end is not None:
+        phases = [phase for phase, _ in _PHASE_SETS[args.phase_set]]
+        if start not in phases or end not in phases or phases.index(start) > phases.index(end):
+            raise ValueError("性能分析必须指定有效且顺序正确的起止相位")
     if args.sglang_commit is None or len(args.sglang_commit) != 40 or any(
         char not in "0123456789abcdefABCDEF" for char in args.sglang_commit
     ):
@@ -197,7 +208,7 @@ def main() -> int:
         return 2
 
     started_at = datetime.now(timezone.utc)
-    run_id = started_at.strftime("%Y%m%dT%H%M%SZ")
+    run_id = started_at.strftime("%Y%m%dT%H%M%S.%fZ")
     record = {
         "schema_version": 1,
         "benchmark": "sglang-hicache-admission-shortfall",
@@ -210,15 +221,11 @@ def main() -> int:
             "server_host": args.host,
             "local_gpu_inventory": workload.local_gpu_inventory(args.host),
         },
-        "args": {
-            key: str(value) if isinstance(value, Path) else value
-            for key, value in vars(args).items()
-        },
+        "args": workload.jsonable_args(args),
         "phases": [],
         "status": "running",
     }
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = args.output_dir / f"results-{run_id}.json"
 
     exit_code = 0
     try:
@@ -226,14 +233,15 @@ def main() -> int:
         record["status"] = "complete"
     except (requests.RequestException, RuntimeError, ValueError, KeyError) as exc:
         record["status"] = "failed"
-        record["error"] = str(exc)
+        message = str(exc)
+        if args.profile_admin_key:
+            message = message.replace(args.profile_admin_key, "[REDACTED]")
+        record["error"] = message
         exit_code = 1
-        print(f"负载失败：{exc}", file=sys.stderr)
+        print(f"负载失败：{message}", file=sys.stderr)
     finally:
         record["finished_at_utc"] = datetime.now(timezone.utc).isoformat()
-        output_path.write_text(
-            json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        output_path = workload.write_result(args.output_dir, record)
         print(f"结果包：{output_path}")
     return exit_code
 
@@ -268,80 +276,75 @@ def run_phases(args: argparse.Namespace, record: dict) -> None:
         }
 
     phases = _PHASE_SETS[args.phase_set]
-    profile_events = []
-    for phase, conc in phases:
-        if phase != "seed":
-            time.sleep(args.pre_flush_sleep)
-            client.flush_cache()
-        if args.profile_start_phase == phase:
-            headers = (
-                {"Authorization": f"Bearer {args.profile_admin_key}"}
-                if args.profile_admin_key
-                else {}
-            )
-            client.session.post(
-                f"{base_url}/start_profile",
-                json={
-                    "output_dir": args.profile_output_dir,
-                    "activities": ["CPU", "GPU"],
-                },
-                headers=headers,
-                timeout=60,
-            ).raise_for_status()
-            profile_events.append({"event": "start", "phase": phase, "t": time.time()})
-            print(f"[profile] start @ {phase} -> {args.profile_output_dir}")
-        before = counter_snapshot(client.metrics())
-        wall_start = time.monotonic()
-        with ThreadPoolExecutor(max_workers=conc) as pool:
-            requests_list = list(
-                pool.map(
-                    lambda i: client.generate(
-                        prompt_ids,
-                        salts[i],
-                        f"{phase}-{record['run_id']}-{i:02d}",
-                        args.max_new_tokens,
-                    ),
-                    range(args.requests),
+
+    def stop_profile():
+        client.session.post(
+            f"{base_url}/stop_profile", headers=client.admin_headers, timeout=120
+        ).raise_for_status()
+        record["profile_events"].append({"event": "stop", "phase": phase, "t": time.time()})
+        print(f"[profile] stop @ {phase}")
+
+    # 仅在本次 start 成功后登记停止操作。提前退出也会执行一次。
+    with ExitStack() as profiling:
+        for phase, conc in phases:
+            if phase != "seed":
+                time.sleep(args.pre_flush_sleep)
+                client.flush_cache()
+            if args.profile_start_phase == phase:
+                client.session.post(
+                    f"{base_url}/start_profile",
+                    json={
+                        "output_dir": args.profile_output_dir,
+                        "activities": ["CPU", "GPU"],
+                    },
+                    headers=client.admin_headers,
+                    timeout=60,
+                ).raise_for_status()
+                record["profile_events"] = [{"event": "start", "phase": phase, "t": time.time()}]
+                profiling.callback(stop_profile)
+                print(f"[profile] start @ {phase} -> {args.profile_output_dir}")
+            before = counter_snapshot(client.metrics())
+            wall_start = time.monotonic()
+            with ThreadPoolExecutor(max_workers=conc) as pool:
+                requests_list = list(
+                    pool.map(
+                        lambda i, phase=phase: client.generate(
+                            prompt_ids,
+                            salts[i],
+                            f"{phase}-{record['run_id']}-{i:02d}",
+                            args.max_new_tokens,
+                        ),
+                        range(args.requests),
+                    )
                 )
+            wall = time.monotonic() - wall_start
+            drain = wait_backup_drain(client, args.drain_timeout)
+            after = counter_snapshot(client.metrics())
+            entry = {
+                "phase": phase,
+                "concurrency": conc,
+                "requests": requests_list,
+                "summary": summarize_phase(requests_list),
+                "unfulfilled_deltas": unfulfilled_deltas(before, after),
+                "counters_before": before,
+                "counters_after": after,
+                "drain": drain,
+                "wall_s": wall,
+            }
+            record["phases"].append(entry)
+            print(
+                f"[{phase}] conc={conc} wall={wall:.1f}s cached_sum="
+                f"{entry['summary']['cached_tokens_sum']} storage_hits="
+                f"{entry['summary']['storage_hit_requests']}/{args.requests} "
+                f"ttft_med={entry['summary']['ttft_median_s']:.3f}s "
+                f"unfulfilled={entry['unfulfilled_deltas']} drain={drain}"
             )
-        wall = time.monotonic() - wall_start
-        drain = wait_backup_drain(client, args.drain_timeout)
-        after = counter_snapshot(client.metrics())
-        entry = {
-            "phase": phase,
-            "concurrency": conc,
-            "requests": requests_list,
-            "summary": summarize_phase(requests_list),
-            "unfulfilled_deltas": unfulfilled_deltas(before, after),
-            "counters_after": after,
-            "drain": drain,
-            "wall_s": wall,
-        }
-        record["phases"].append(entry)
-        print(
-            f"[{phase}] conc={conc} wall={wall:.1f}s cached_sum="
-            f"{entry['summary']['cached_tokens_sum']} storage_hits="
-            f"{entry['summary']['storage_hit_requests']}/{args.requests} "
-            f"ttft_med={entry['summary']['ttft_median_s']:.3f}s "
-            f"unfulfilled={entry['unfulfilled_deltas']} drain={drain}"
-        )
-        if args.storage_dir is not None and phase == "seed":
-            record["storage_snapshots"]["post_seed"] = storage_dir_snapshot(
-                args.storage_dir
-            )
-        if args.profile_end_phase == phase:
-            headers = (
-                {"Authorization": f"Bearer {args.profile_admin_key}"}
-                if args.profile_admin_key
-                else {}
-            )
-            client.session.post(
-                f"{base_url}/stop_profile", headers=headers, timeout=120
-            ).raise_for_status()
-            profile_events.append({"event": "stop", "phase": phase, "t": time.time()})
-            print(f"[profile] stop @ {phase}")
-    if profile_events:
-        record["profile_events"] = profile_events
+            if args.storage_dir is not None and phase == "seed":
+                record["storage_snapshots"]["post_seed"] = storage_dir_snapshot(
+                    args.storage_dir
+                )
+            if args.profile_end_phase == phase:
+                profiling.close()
 
     # 冷探针（G0-3）：flush 后独立 salt + 独立内容必须全冷（证明 flush 清了
     # L1/L2；serial 的 storage>0 反证 flush 未清 L3）
@@ -364,6 +367,7 @@ def run_phases(args: argparse.Namespace, record: dict) -> None:
         record["storage_snapshots"]["post_final"] = storage_dir_snapshot(
             args.storage_dir
         )
+    workload.validate_cache_result("P", probe, min_host_hit_ratio=0)
 
 
 if __name__ == "__main__":

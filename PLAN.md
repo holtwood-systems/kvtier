@@ -1,6 +1,6 @@
 # kvtier 后续开发计划
 
-更新时间：2026-11-21
+2026-12-30 更新
 
 ## 目标与边界
 
@@ -14,6 +14,25 @@
 单卡 L2 基准只能说明指定模型、指定设备和指定配置下的 host 回载表现；它不能代表
 多卡、L3、EAGLE 或问题 #31600 的完整复现。没有真实 GPU 结果包和审计记录时，不发布
 性能结论。
+
+## 接手顺序（2026-12-30）
+
+K0 和 K1 的单包统计已在 CPU 上完成。接手时先核对证据，#31600 用 W/E/R/P
+试次，#49221 用固定相位的逐请求记录。下方 11 月记录保留当时的实验口径。
+
+| 顺序 | 实施位置与交付 | 通过与停止条件 |
+|---|---|---|
+| [x] K0 回归 | `make test` 分进程运行两组离线测试，含客户端清理、相位错序、计数器回退和冷探针反例 | #31600 通过 69 项，#49221 通过 14 项。保留 `make audit RESULT=...` 的原格式与行为 |
+| [x] K0 审计 | `make audit-49221 RESULT="$result"` 运行[独立相位审计](.agents/notes/implemented/testing/2026-12-30-admission-result-audit.md) | 直接调用 `python3 bench/repro-49221/validate_results.py -- "$result"` 可区分完整 0、实验失败 1、证据缺失或矛盾 2。Make 仅区分成功和失败 |
+| [x] K1 单包统计 | 同一运行按 salt 和请求索引配对 serial 与各 burst。成功时输出 JSON，含各相位 storage 命中请求率、storage token 总数、TTFT 中位数、各已知 reason 增量和额外原因总量 | `limitations` 非空时先查限制。`drain_converged` 和 `backup_caught_up` 分开看。完整记录也可能零命中 |
+| [ ] K1 独立重复与归因 | 取得两次独立运行的严格审计结果，按[原设计第 5 节](docs/bench-design/2026-11-20-repro-49221.md)依次复核 G0 和 G1/G2。先核对模型、版本、存储配置和请求形状 | 原 32 请求设计要求 seed 写入至少 32 × 5888 token，serial 至少 31 条 storage 命中。缩小样本只验证工具。分母为零不报比值。未排空、缺快照、计数器回退或 cold 命中时停止归因 |
+| [ ] K2 受控复测 | 仅在有可判别假设、设备与运行授权后做单变量对照。保存两臂实际配置、版本、原始请求和审计结果 | 假设未获支持也记录负结果。重跑、修改上游、发布评论或 PR 分别决策 |
+
+本轮只读回放 #31600 的 19 份历史 JSON，9 份 `complete` 返回 0，10 份
+`failed` 返回 1。另对 #49221 的 8 份历史 JSON 各运行两次，文件哈希不变。
+1 份 `failed` 返回 1，7 份 `complete` 均缺少成对计数器快照，返回 2。
+其中 2 份首先触发旧认证字段检查。另 1 份剖析包未纳入回放。保留历史原件，
+不补零。这批材料不足以按新契约判定复现或发布性能结论。
 
 ## 当前已完成
 
@@ -123,9 +142,9 @@
 
 ```bash
 make test
-cd bench/repro-31600
-python3 workload.py --dry-run
-python3 validate_results.py results/results-<UTC>.json
+python3 bench/repro-31600/workload.py --dry-run
+# 已有 #31600 结果包时，将 RESULT 设为本地 JSON 路径
+make audit RESULT="${RESULT:?}"
 ```
 
 ## 暂不执行

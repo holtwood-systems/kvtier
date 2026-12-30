@@ -6,6 +6,7 @@ import json
 import math
 import platform
 import random
+import re
 import shutil
 import socket
 import statistics
@@ -16,7 +17,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import requests
-
 
 _TOKEN_SEED = (
     "Hierarchical KV cache moves inactive prefixes between GPU and host memory. "
@@ -49,7 +49,7 @@ _COUNTER_NAMES = (
     "sglang:load_back_tokens_total",
     "sglang:load_back_bytes_total",
     # main 新增（#37503 族）：6afee75f 上不存在，metric_total 记 None，
-    # 不参与 validate_metric_deltas 等任何既有判据。
+    # 不参与既有的正增量判据。
     "sglang:storage_prefetch_hit_tokens_total",
     "sglang:storage_backup_failed_tokens_total",
 )
@@ -81,42 +81,37 @@ def build_measurement_plan(num_trials: int, seed: int) -> list[list[str]]:
     return orders
 
 
+class GenerationError(RuntimeError):
+    """服务返回的生成流不符合本次测量要求。"""
+
+
 def cache_details(meta: dict) -> dict[str, int]:
-    details = meta.get("cached_tokens_details") or {}
-    return {
-        "device": int(details.get("device", 0)),
-        "host": int(details.get("host", 0)),
-        "storage": int(details.get("storage", 0)),
-    }
+    details = meta.get("cached_tokens_details", {})
+    if not isinstance(details, dict):
+        raise GenerationError("cached_tokens_details 必须是对象")
+    counts = {key: details.get(key, 0) for key in ("device", "host", "storage")}
+    if any(type(count) is not int or count < 0 for count in counts.values()):
+        raise GenerationError("缓存命中数必须是非负整数")
+    return counts
+
+
+def _metric_samples(metrics_text: str, metric_name: str):
+    # 标签值可含空格。数值紧跟指标及其标签，后面可选时间戳。
+    pattern = rf"^{re.escape(metric_name)}(?:\{{(.*)\}})?[ \t]+(\S+)"
+    for match in re.finditer(pattern, metrics_text, re.MULTILINE):
+        yield match[1] or "", float(match[2])
 
 
 def metric_total(metrics_text: str, metric_name: str) -> float | None:
-    values = []
-    for line in metrics_text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        sample_name = line.split("{", 1)[0].split(None, 1)[0]
-        if sample_name != metric_name:
-            continue
-        fields = line.rsplit(None, 2)
-        values.append(float(fields[-2] if len(fields) == 3 else fields[-1]))
+    values = [value for _, value in _metric_samples(metrics_text, metric_name)]
     return sum(values) if values else None
 
 
 def metric_reason_totals(metrics_text: str, metric_name: str) -> dict[str, float]:
     """按 reason label 聚合 `name{reason="..."}` 样本；指标族缺席返回空 dict。"""
     totals: dict[str, float] = {}
-    for line in metrics_text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        sample_name = line.split("{", 1)[0].split(None, 1)[0]
-        labels_start = line.find("{")
-        labels_end = line.rfind("}")
-        if sample_name != metric_name or labels_start == -1 or labels_end == -1:
-            continue
-        fields = line.rsplit(None, 2)
-        value = float(fields[-2] if len(fields) == 3 else fields[-1])
-        for pair in line[labels_start + 1 : labels_end].split(","):
+    for labels, value in _metric_samples(metrics_text, metric_name):
+        for pair in labels.split(","):
             key, sep, raw = pair.partition("=")
             if sep and key.strip() == "reason":
                 reason = raw.strip().strip('"')
@@ -222,7 +217,6 @@ class SGLangClient:
             payload["cache_salt"] = cache_salt
         started = time.perf_counter()
         ttft = None
-        output_events = 0
         last_completion_tokens = 0
         final_meta = {}
         saw_done = False
@@ -249,24 +243,50 @@ class SGLangClient:
                 try:
                     event = json.loads(body)
                 except json.JSONDecodeError as exc:
-                    raise RuntimeError(f"收到无法解析的 SSE JSON: {body[:160]}") from exc
+                    raise GenerationError(f"收到无法解析的 SSE JSON: {body[:160]}") from exc
+                if not isinstance(event, dict):
+                    raise GenerationError(f"请求 {rid} 的 SSE 事件必须是对象")
                 if "error" in event:
-                    raise RuntimeError(f"SGLang 返回错误: {event['error']}")
-                meta = event.get("meta_info") or {}
-                if meta:
-                    final_meta = meta
-                completion_tokens = int(meta.get("completion_tokens", 0))
-                if completion_tokens > last_completion_tokens:
-                    output_events += completion_tokens - last_completion_tokens
-                    last_completion_tokens = completion_tokens
-                    if ttft is None:
-                        ttft = time.perf_counter() - started
+                    raise GenerationError(f"SGLang 返回错误: {event['error']}")
+                meta = event.get("meta_info", {})
+                if not isinstance(meta, dict):
+                    raise GenerationError(f"请求 {rid} 的 meta_info 必须是对象")
+                reason = meta.get("finish_reason")
+                if isinstance(reason, dict):
+                    reason = reason.get("type")
+                if reason in ("abort", "error"):
+                    raise GenerationError(f"请求 {rid} 生成失败: {reason}")
+                # 结束事件可能只带 finish_reason，保留前面已收到的统计字段。
+                final_meta.update(meta)
+                if "completion_tokens" not in meta:
+                    continue
+                count = meta["completion_tokens"]
+                if type(count) is not int or not last_completion_tokens <= count <= max_new_tokens:
+                    raise GenerationError(f"请求 {rid} 的累计 completion_tokens 异常: {count}")
+                if count > 0 and ttft is None:
+                    ttft = time.perf_counter() - started
+                last_completion_tokens = count
 
         total = time.perf_counter() - started
         if not saw_done:
-            raise RuntimeError(f"请求 {rid} 的 SSE 流未正常结束")
+            raise GenerationError(f"请求 {rid} 的 SSE 流未正常结束")
         if ttft is None:
-            raise RuntimeError(f"请求 {rid} 没有产生可计时的输出 token 事件")
+            raise GenerationError(f"请求 {rid} 没有产生可计时的输出 token 事件")
+        if last_completion_tokens != max_new_tokens:
+            raise GenerationError(
+                f"请求 {rid} 只产生了 {last_completion_tokens}/{max_new_tokens} 个 token"
+            )
+        prompt_tokens = final_meta.get("prompt_tokens")
+        if prompt_tokens is not None and (
+            type(prompt_tokens) is not int or prompt_tokens != len(input_ids)
+        ):
+            raise GenerationError(f"请求 {rid} 的 prompt_tokens 与输入长度不一致")
+        details = cache_details(final_meta)
+        cached = final_meta.get("cached_tokens", 0)
+        if type(cached) is not int or not 0 <= cached <= len(input_ids):
+            raise GenerationError(f"请求 {rid} 的 cached_tokens 无效")
+        if sum(details.values()) > len(input_ids) or (cached and not any(details.values())):
+            raise GenerationError(f"请求 {rid} 的缓存明细与输入或命中数不一致")
 
         return {
             "rid": rid,
@@ -274,11 +294,11 @@ class SGLangClient:
             "input_token_count": len(input_ids),
             "ttft_s": ttft,
             "total_s": total,
-            "output_token_events": output_events,
-            "prompt_tokens": final_meta.get("prompt_tokens"),
+            "output_token_events": last_completion_tokens,
+            "prompt_tokens": prompt_tokens,
             "completion_tokens": final_meta.get("completion_tokens"),
-            "cached_tokens": final_meta.get("cached_tokens", 0),
-            "cached_tokens_details": cache_details(final_meta),
+            "cached_tokens": cached,
+            "cached_tokens_details": details,
         }
 
 
@@ -375,13 +395,13 @@ def validate_cache_result(
                     f"{result['rid']} 未形成 L3 命中: details={details}"
                 )
             return
-        minimum = math.floor(result["input_token_count"] * min_host_hit_ratio)
         # host 与 storage 都是合法的分层命中；L2-only 配置下 storage 恒为 0
-        if details["host"] + details["storage"] < minimum:
+        hit_ratio = (details["host"] + details["storage"]) / result["input_token_count"]
+        if hit_ratio < min_host_hit_ratio:
             raise RuntimeError(
                 f"{result['rid']} 未形成足够的分层命中: "
                 f"host={details['host']}, storage={details['storage']}, "
-                f"要求 >= {minimum}, details={details}"
+                f"命中率 {hit_ratio:.6f} < {min_host_hit_ratio}, details={details}"
             )
     elif sum(details.values()) != 0:
         raise RuntimeError(
@@ -438,18 +458,20 @@ def _stage_delta(record: dict, stage: str, name: str) -> float | None:
 
 def classify_failure(exc: BaseException, record: dict) -> str:
     """按已采集证据给失败归因；不匹配任何规则时如实返回 unknown。"""
-    if not (record.get("phases") or {}).get("W"):
-        return "config"
     error_text = str(exc).lower()
     if "short read" in error_text or "failed to fetch" in error_text:
         return "storage_read_failed"
+    if isinstance(exc, (GenerationError, requests.RequestException)):
+        return "unknown"
+    if not (record.get("phases") or {}).get("W"):
+        return "config"
     storage_writes = _stage_delta(
         record, "post_evict", "sglang:backuped_tokens_total"
     ) or _stage_delta(record, "post_write", "sglang:backuped_tokens_total")
     snapshots = record.get("storage_snapshots") or {}
-    growth = bin_bytes_growth(snapshots.get("post_write"), snapshots.get("post_evict"))
-    if growth is None:
-        growth = bin_bytes_growth(snapshots.get("pre_write"), snapshots.get("post_write"))
+    growth = bin_bytes_growth(
+        snapshots.get("pre_write"), snapshots.get("post_evict", snapshots.get("post_write"))
+    )
     backed_up = (storage_writes or 0) > 0 or (growth is not None and growth > 0)
     if not backed_up:
         return "not_backed_up"
@@ -486,16 +508,6 @@ def counter_deltas(before: dict, after: dict) -> dict[str, float | None]:
     return deltas
 
 
-def validate_metric_deltas(deltas: dict) -> None:
-    for name in (
-        "sglang:hicache_backup_tokens_total",
-        "sglang:evicted_tokens_total",
-        "sglang:load_back_tokens_total",
-    ):
-        if deltas.get(name) is None or deltas[name] <= 0:
-            raise RuntimeError(f"指标 {name} 没有正增量，无法证明目标缓存路径已执行")
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
@@ -523,7 +535,7 @@ def parse_args() -> argparse.Namespace:
         "--expected-storage-backend",
         default=None,
         help="要求服务端 hicache_storage_backend 等于该值（如 file）；"
-        "开启后 R 阶段把 host+storage 都计为分层命中。",
+        "开启后 R 阶段按 storage > 0 判断 L3 命中。",
     )
     parser.add_argument(
         "--storage-dir",
@@ -588,12 +600,25 @@ def validate_args(args: argparse.Namespace) -> None:
     ):
         if value <= 0:
             raise ValueError(f"{flag} 必须大于 0")
+    if not math.isfinite(args.evict_factor):
+        raise ValueError("--evict-factor 必须是有限数值")
     if args.evict_factor <= 1 and args.evict_total_tokens is None:
         raise ValueError("--evict-factor 必须大于 1，或显式给出 --evict-total-tokens")
     if args.evict_total_tokens is not None and args.evict_total_tokens <= 0:
         raise ValueError("--evict-total-tokens 必须大于 0")
-    if args.backup_wait < 0:
-        raise ValueError("--backup-wait 不能小于 0")
+    for flag, wait in (
+        ("--backup-wait", args.backup_wait),
+        ("--post-evict-wait", args.post_evict_wait),
+    ):
+        if not math.isfinite(wait) or wait < 0:
+            raise ValueError(f"{flag} 必须为非负有限数值")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise ValueError("--timeout 必须为正有限数值")
+    if args.salt_mode == "none" and args.evict_content_mode == "shared":
+        raise ValueError(
+            "salt-mode=none 下共享 E 内容会被去重，无法产生驱逐压力，"
+            "请改用 --evict-content-mode per-request"
+        )
     if not 0 < args.min_host_hit_ratio <= 1:
         raise ValueError("--min-host-hit-ratio 必须位于 (0, 1]")
     if args.storage_dir is not None and args.host not in (
@@ -619,7 +644,7 @@ def print_dry_run(args: argparse.Namespace) -> None:
     print(f"试验数：{args.num_trials}；配对顺序：{plan}")
     print("E 阶段请求数将在运行时根据 /server_info 的 token_capacity 推导")
     if args.salt_mode == "none":
-        print("salt-mode=none：全请求不带 cache_salt（E 与 W 共享前缀将保活浅层路径）")
+        print("salt-mode=none：全请求不带 cache_salt，E 使用逐请求独立内容")
     else:
         print("W/R 每轮共用一个 salt；P 与 E 使用独立 salt，避免跨轮前缀污染")
     print("分阶段 counter 快照：post_write / post_evict / post_measure")
@@ -630,7 +655,7 @@ def print_dry_run(args: argparse.Namespace) -> None:
     if args.expected_storage_backend is not None:
         print(
             f"L3 模式：期望后端 {args.expected_storage_backend}，"
-            "R 命中按 host+storage 计，失败时写 failure_classification"
+            f"R 命中按 storage > 0 判定，模式为 {args.expect_mode}"
         )
 
 
@@ -653,12 +678,6 @@ def run_benchmark(args: argparse.Namespace, record: dict) -> None:
         )
     if args.evict_request_tokens + args.max_new_tokens >= max_model_len:
         raise RuntimeError("--evict-request-tokens 超出模型上下文限制")
-    if args.salt_mode == "none" and args.evict_content_mode == "shared":
-        raise RuntimeError(
-            "salt-mode=none 下共享 E 内容会在内容寻址缓存中 dedup，"
-            "不产生驱逐压力（实测 R 直接 device 命中）；"
-            "请改用 --evict-content-mode per-request"
-        )
     evict_ids = build_exact_token_ids(seed_ids, args.evict_request_tokens)
     # W/R 每轮使用相互独立的内容而非依赖 cache_salt 隔离：
     # saltless 命名空间下同内容跨轮 dedup——R-000 从 L3 重新物化
@@ -853,8 +872,6 @@ def run_benchmark(args: argparse.Namespace, record: dict) -> None:
             "counter_deltas": deltas,
         }
     )
-    validate_metric_deltas(deltas)
-
     reload_results = [trial["results"]["R"] for trial in trials]
     cold_results = [trial["results"]["P"] for trial in trials]
     ratios = [trial["ttft_ratio_r_over_p"] for trial in trials]
@@ -865,20 +882,35 @@ def run_benchmark(args: argparse.Namespace, record: dict) -> None:
         "l2_slower_than_cold_in_this_run": statistics.median(ratios) > 1.0,
         "scope": "single-GPU HiCache L2 microbenchmark; not an issue #31600 reproduction",
     }
-    print(
-        f"配对 TTFT R/P median={record['summary']['paired_ttft_ratio_median']:.3f}；"
-        "该结果只描述本次单卡 L2 微基准，不代表复现 #31600。"
-    )
 
 
 def jsonable_args(args: argparse.Namespace) -> dict:
     return {
         key: str(value) if isinstance(value, Path) else value
         for key, value in vars(args).items()
+        if key != "profile_admin_key"
     }
 
 
+def write_result(output_dir: Path, record: dict) -> Path:
+    text = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
+    stem = f"results-{record['run_id']}"
+    path = output_dir / f"{stem}.json"
+    attempt = 0
+    while True:
+        try:
+            with path.open("x", encoding="utf-8") as output:
+                output.write(text)
+            return path
+        except FileExistsError:
+            attempt += 1
+            path = output_dir / f"{stem}-{attempt}.json"
+
+
 def main() -> int:
+    # 其他基准按文件路径单独加载 SGLangClient，仅正式采集入口依赖同目录审计器。
+    from validate_results import validate_record
+
     args = parse_args()
     try:
         validate_args(args)
@@ -890,7 +922,7 @@ def main() -> int:
         return 0
 
     started_at = datetime.now(timezone.utc)
-    run_id = started_at.strftime("%Y%m%dT%H%M%SZ")
+    run_id = started_at.strftime("%Y%m%dT%H%M%S.%fZ")
     record = {
         "schema_version": 1,
         "benchmark": "sglang-hicache-l2-single-gpu",
@@ -908,12 +940,16 @@ def main() -> int:
         "status": "running",
     }
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    output_path = args.output_dir / f"results-{run_id}.json"
 
     exit_code = 0
     try:
         run_benchmark(args, record)
+        validate_record({**record, "status": "complete"})
         record["status"] = "complete"
+        print(
+            f"配对 TTFT R/P median={record['summary']['paired_ttft_ratio_median']:.3f}；"
+            "该结果只描述本次单卡 L2 微基准，不代表复现 #31600。"
+        )
     except (requests.RequestException, RuntimeError, ValueError, KeyError) as exc:
         record["status"] = "failed"
         record["error"] = str(exc)
@@ -925,9 +961,7 @@ def main() -> int:
         exit_code = 1
     finally:
         record["finished_at_utc"] = datetime.now(timezone.utc).isoformat()
-        output_path.write_text(
-            json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
+        output_path = write_result(args.output_dir, record)
         print(f"结果包：{output_path}")
     return exit_code
 

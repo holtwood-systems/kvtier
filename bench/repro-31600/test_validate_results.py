@@ -4,7 +4,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 _MODULE_PATH = Path(__file__).with_name("validate_results.py")
 _SPEC = importlib.util.spec_from_file_location("hicache_l2_validate_results", _MODULE_PATH)
 validator = importlib.util.module_from_spec(_SPEC)
@@ -161,6 +160,14 @@ class ValidateResultsTest(unittest.TestCase):
         with self.assertRaises(validator.ValidationError):
             validator.validate_record(record)
 
+    def test_rejects_host_hit_ratio_below_threshold(self):
+        record = complete_record()
+        record["trials"][0]["results"]["R"]["cached_tokens_details"]["host"] = 10
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+        record["args"]["min_host_hit_ratio"] = 10 / 12
+        self.assertEqual(validator.validate_record(record)["status"], "complete")
+
     def test_rejects_malformed_nested_summary(self):
         record = complete_record()
         record["summary"]["reload"] = None
@@ -219,6 +226,141 @@ class ValidateResultsTest(unittest.TestCase):
         with self.assertRaises(validator.ValidationError):
             validator.validate_record(record)
 
+    def test_rejects_invalid_diagnostic_load_back_and_miss_markers(self):
+        for base, delta, miss in (
+            (diagnostic_complete_record, -1, True),
+            (l3_complete_record, 0, False),
+            (l3_complete_record, 12, True),
+            (complete_record, 0, False),
+        ):
+            record = base()
+            record["args"]["expect_mode"] = "diagnostic"
+            record["metrics"]["counter_deltas"]["sglang:load_back_tokens_total"] = delta
+            record["trials"][0]["results"]["R"]["l3_diagnostic_miss"] = miss
+            with self.subTest(base=base, delta=delta), self.assertRaises(validator.ValidationError):
+                validator.validate_record(record)
+        record = diagnostic_complete_record()
+        record["trials"][0]["results"]["R"]["cached_tokens_details"]["host"] = 1
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+
+    def test_rejects_conflicting_generation_counts(self):
+        for field, value in (
+            ("output_token_events", True),
+            ("output_token_events", 2),
+            ("completion_tokens", 0),
+            ("prompt_tokens", 11),
+            ("cached_tokens", 1),
+        ):
+            record = complete_record()
+            record["trials"][0]["results"]["P"][field] = value
+            with (
+                self.subTest(field=field, value=value),
+                self.assertRaises(validator.ValidationError),
+            ):
+                validator.validate_record(record)
+        record = complete_record()
+        record["args"]["max_new_tokens"] = 8
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+
+    def test_rejects_summary_inconsistent_with_raw_measurements(self):
+        for field in ("ttft_median_s", "ttft_mean_s", "total_median_s"):
+            record = complete_record()
+            record["summary"]["reload"][field] = 99
+            with self.subTest(field=field), self.assertRaises(validator.ValidationError):
+                validator.validate_record(record)
+        record = complete_record()
+        record["summary"]["l2_slower_than_cold_in_this_run"] = False
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+
+    def test_recomputes_counters_from_snapshots(self):
+        record = complete_record()
+        metrics = record["metrics"]
+        metrics["counters_before"] = {key: None for key in metrics["counter_deltas"]}
+        metrics["counters_after"] = metrics["counter_deltas"].copy()
+        self.assertEqual(validator.validate_record(record)["status"], "complete")
+        metrics["counters_before"]["sglang:evicted_tokens_total"] = 5
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+        del metrics["counters_before"]
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+
+    def test_validates_stage_counters_and_final_snapshot(self):
+        name = "sglang:backuped_tokens_total"
+        for stage in ("post_write", "post_measure", "post_drain"):
+            for bad in ({}, -1, float("nan")):
+                record = l3_complete_record()
+                record["metrics"]["stage_counters"][stage] = {name: bad}
+                with self.subTest(stage=stage, bad=bad), self.assertRaises(validator.ValidationError):
+                    validator.validate_record(record)
+
+        record = l3_complete_record()
+        metrics = record["metrics"]
+        deltas = metrics["counter_deltas"]
+        metrics["counters_before"].update(dict.fromkeys(deltas))
+        deltas[name] = 18
+        metrics["counters_after"] = deltas.copy()
+        metrics["stage_counters"]["post_measure"] = deltas.copy()
+        self.assertEqual(validator.validate_record(record)["status"], "complete")
+        deltas[name] = 777
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+        deltas[name] = 18
+        metrics["stage_counters"]["post_measure"][name] = 1
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+
+    def test_recomputes_eviction_plan(self):
+        record = complete_record()
+        record["args"].update(evict_total_tokens=5, evict_factor=1.1)
+        record["eviction"].update(device_token_capacity=20, target_total_tokens=5)
+        self.assertEqual(validator.validate_record(record)["status"], "complete")
+        record["eviction"]["device_token_capacity"] = 999
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+        record["eviction"]["device_token_capacity"] = 20
+        record["args"]["evict_total_tokens"] = 1200
+        record["eviction"]["target_total_tokens"] = 1200
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+        record["args"]["evict_total_tokens"] = None
+        record["eviction"]["target_total_tokens"] = 5
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+        record["eviction"].update(target_total_tokens=22, num_requests=4)
+        record["phases"]["E"] *= 4
+        self.assertEqual(validator.validate_record(record)["status"], "complete")
+
+    def test_rejects_reordered_pairs_and_inconsistent_trial_ids(self):
+        record = complete_record()
+        record["trials"][0]["trial"] = 2
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+        record = complete_record()
+        record["args"]["seed"] = 31600
+        record["measurement_plan"][0] = ["P", "R"]
+        record["trials"][0]["order"] = ["P", "R"]
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+
+    def test_rejects_invalid_l3_path_evidence(self):
+        record = l3_complete_record()
+        del record["metrics"]["stage_counters"]["post_measure"]
+        with self.assertRaises(validator.ValidationError):
+            validator.validate_record(record)
+        for value in (-1, "12", True, None):
+            record = l3_complete_record()
+            record["metrics"]["stage_counters"]["post_evict"]["sglang:backuped_tokens_total"] = 0
+            record["storage_snapshots"] = {
+                "pre_write": [],
+                "post_evict": [{"name": "page.bin", "size": value}],
+            }
+            with self.subTest(value=value), self.assertRaises(validator.ValidationError):
+                validator.validate_record(record)
+
     def test_strict_mode_still_rejects_zero_storage(self):
         # 同形状包不带 expect_mode（旧 strict 语义）必须继续报错
         record = diagnostic_complete_record()
@@ -254,17 +396,16 @@ class ValidateResultsTest(unittest.TestCase):
         self.assertEqual(result["failure_classification"], "index_evicted")
 
     def test_failed_rejects_unknown_classification(self):
-        with self.assertRaises(validator.ValidationError):
-            validator.validate_record(
-                {
-                    "schema_version": 1,
-                    "benchmark": "sglang-hicache-l2-single-gpu",
-                    "run_id": "run",
-                    "status": "failed",
-                    "error": "x",
-                    "failure_classification": "made_up_reason",
-                }
-            )
+        record = {
+            "schema_version": 1,
+            "benchmark": "sglang-hicache-l2-single-gpu",
+            "run_id": "run",
+            "status": "failed",
+            "error": "x",
+        }
+        for invalid in ("made_up_reason", []):
+            with self.subTest(invalid=invalid), self.assertRaises(validator.ValidationError):
+                validator.validate_record({**record, "failure_classification": invalid})
 
     def test_cli_reads_json_result(self):
         with tempfile.TemporaryDirectory() as directory:

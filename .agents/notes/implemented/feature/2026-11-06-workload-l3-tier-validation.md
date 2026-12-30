@@ -15,10 +15,9 @@ Status: implemented
 
 1. 新增 `--expected-storage-backend` 参数（默认 None）：传入后端名时，
    配置校验改为要求 `hicache_storage_backend` 恰等于该值，其余约束不变。
-2. R 阶段命中校验在 storage 后端开启时改为
-   `host + storage >= min_host_hit_ratio`（两层都是合法缓存命中；
-   参数名保持不变，语义扩展为"分层命中"）。P 阶段的"全字段为 0"冷
-   prefill 校验不变。
+2. R 阶段按 host 与 storage 之和计算分层命中。后续区分 L2 和 L3
+   路径，严格 L3 单独要求 storage 为正。P 阶段仍要求全冷。诊断模式
+   和计数器约束见[基准完成条件](../bug-fix/2026-12-29-benchmark-completion.md)。
 3. 结果 JSON 的 `args` 自动记录新参数，`cached_tokens_details` 逐 trial
    原样保留三层分布——host/storage 拆分交给 evidence README 解读，
    workload 不替读者下结论。

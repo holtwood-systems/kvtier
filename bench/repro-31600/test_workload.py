@@ -1,10 +1,10 @@
-import importlib.util
 import argparse
+import importlib.util
 import json
 import tempfile
 import unittest
 from pathlib import Path
-
+from unittest.mock import patch
 
 _MODULE_PATH = Path(__file__).with_name("workload.py")
 _SPEC = importlib.util.spec_from_file_location("hicache_l2_workload", _MODULE_PATH)
@@ -49,40 +49,33 @@ class FakeSession:
 
 
 class WorkloadTest(unittest.TestCase):
+    def _args(self, *options):
+        with patch("sys.argv", ["workload.py", *options]):
+            return workload.parse_args()
+
     def test_formal_run_requires_a_commit_sha(self):
-        args = argparse.Namespace(
-            num_trials=1,
-            prefix_tokens=1,
-            tail_tokens=1,
-            max_new_tokens=1,
-            evict_request_tokens=1,
-            evict_factor=1.1,
-            evict_total_tokens=None,
-            backup_wait=0,
-            min_host_hit_ratio=0.9,
-            sglang_commit=None,
-            storage_dir=None,
-            dry_run=False,
-        )
         with self.assertRaises(ValueError):
-            workload.validate_args(args)
+            workload.validate_args(self._args())
 
     def test_formal_run_accepts_a_valid_commit_sha(self):
-        args = argparse.Namespace(
-            num_trials=1,
-            prefix_tokens=1,
-            tail_tokens=1,
-            max_new_tokens=1,
-            evict_request_tokens=1,
-            evict_factor=1.1,
-            evict_total_tokens=None,
-            backup_wait=0,
-            min_host_hit_ratio=0.9,
-            sglang_commit="0123456789abcdef0123456789abcdef01234567",
-            storage_dir=None,
-            dry_run=False,
+        workload.validate_args(self._args("--sglang-commit", "a" * 40))
+
+    def test_rejects_invalid_timing_and_pressure_before_contacting_server(self):
+        for option, value in (
+            ("--timeout", "0"),
+            ("--timeout", "inf"),
+            ("--backup-wait", "nan"),
+            ("--evict-factor", "inf"),
+            ("--post-evict-wait", "-1"),
+            ("--post-evict-wait", "inf"),
+            ("--salt-mode", "none"),
+        ):
+            args = self._args("--dry-run", option, value)
+            with self.subTest(option=option, value=value), self.assertRaises(ValueError):
+                workload.validate_args(args)
+        workload.validate_args(
+            self._args("--dry-run", "--salt-mode", "none", "--evict-content-mode", "per-request")
         )
-        workload.validate_args(args)
 
     def test_exact_token_ids(self):
         self.assertEqual(
@@ -106,6 +99,12 @@ class WorkloadTest(unittest.TestCase):
             workload.metric_total(metrics, "sglang:load_back_tokens_total"), 15
         )
 
+    def test_metric_labels_can_contain_whitespace(self):
+        name = "sglang:storage_prefetch_unfulfilled_tokens_total"
+        metrics = name + '{model_name="model A",reason="dropped"} 42\n'
+        self.assertEqual(workload.metric_total(metrics, name), 42)
+        self.assertEqual(workload.metric_reason_totals(metrics, name), {"dropped": 42})
+
     def test_cache_validation_distinguishes_host_and_cold(self):
         reload = {
             "rid": "R",
@@ -121,6 +120,19 @@ class WorkloadTest(unittest.TestCase):
         workload.validate_cache_result("P", cold, 0.9)
         with self.assertRaises(RuntimeError):
             workload.validate_cache_result("P", reload, 0.9)
+
+    def test_host_hit_ratio_is_not_rounded_down(self):
+        reload = {
+            "rid": "R",
+            "input_token_count": 12,
+            "cached_tokens_details": {"device": 0, "host": 10, "storage": 0},
+        }
+        workload.validate_cache_result("R", reload, 10 / 12)
+        with self.assertRaises(RuntimeError):
+            workload.validate_cache_result("R", reload, 0.9)
+        reload["cached_tokens_details"]["host"] = 0
+        with self.assertRaises(RuntimeError):
+            workload.validate_cache_result("R", reload, 0.01)
 
     def test_diagnostic_mode_records_l3_miss_instead_of_raising(self):
         miss = {
@@ -283,22 +295,118 @@ class WorkloadTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             client.generate([1], "salt", "rid", 1)
 
-    def test_storage_dir_requires_localhost(self):
-        args = argparse.Namespace(
-            num_trials=1,
-            prefix_tokens=1,
-            tail_tokens=1,
-            max_new_tokens=1,
-            evict_request_tokens=1,
-            evict_factor=1.1,
-            evict_total_tokens=None,
-            backup_wait=0,
-            min_host_hit_ratio=0.9,
-            sglang_commit="0123456789abcdef0123456789abcdef01234567",
-            storage_dir=Path("/tmp/hicache"),
-            host="10.0.0.1",
-            dry_run=False,
+    def _generate(self, events, target=2):
+        lines = [b"data: " + json.dumps(event).encode() for event in events]
+        client = workload.SGLangClient("http://unused", 1)
+        client.session = FakeSession(FakeResponse([*lines, b"data: [DONE]"]))
+        return client.generate([1] * 8, "salt", "rid", target)
+
+    def test_rejects_incomplete_or_failed_generation_even_with_done(self):
+        for counts in ([1], [3], [2, 1, 2], [True, 2], [-1, 2]):
+            with self.subTest(counts=counts), self.assertRaises(RuntimeError):
+                self._generate([{"meta_info": {"completion_tokens": n}} for n in counts])
+        for meta in (
+            {"finish_reason": {"type": "abort"}},
+            {"finish_reason": {"type": "error"}},
+            {"prompt_tokens": 7},
+            {"cached_tokens": 1, "cached_tokens_details": {}},
+            {"cached_tokens_details": {"host": -1}},
+            {"cached_tokens_details": []},
+        ):
+            with self.subTest(meta=meta), self.assertRaises(RuntimeError):
+                self._generate([{"meta_info": {"completion_tokens": 2, **meta}}])
+        for event in ([], {"meta_info": ["invalid"]}):
+            with self.subTest(event=event), self.assertRaises(RuntimeError):
+                self._generate([event])
+
+    def test_stream_preserves_counts_and_cache_across_metadata_only_events(self):
+        result = self._generate(
+            [
+                {
+                    "meta_info": {
+                        "completion_tokens": 1,
+                        "cached_tokens": 0,
+                        "cached_tokens_details": {"storage": 6},
+                    }
+                },
+                {"meta_info": {"completion_tokens": 1}},
+                {"meta_info": {"completion_tokens": 3}},
+                {"meta_info": {"finish_reason": {"type": "length"}}},
+            ],
+            target=3,
         )
+        self.assertEqual(result["completion_tokens"], 3)
+        self.assertEqual(result["output_token_events"], 3)
+        self.assertEqual(result["cached_tokens_details"]["storage"], 6)
+
+    def test_diagnostic_cli_accepts_cold_reload_only_with_path_evidence(self):
+        server = {
+            "tp_size": 1,
+            "dp_size": 1,
+            "pp_size": 1,
+            "attn_cp_size": 1,
+            "enable_hierarchical_cache": True,
+            "enable_metrics": True,
+            "enable_cache_report": True,
+            "hicache_host_memory_mode": "cache",
+            "hicache_storage_backend": "file",
+            "hicache_write_policy": "write_through",
+            "internal_states": [{"memory_usage": {"token_capacity": 10}}],
+        }
+        generation = {
+            "input_token_count": 12,
+            "output_token_events": 1,
+            "ttft_s": 1.0,
+            "total_s": 2.0,
+            "cached_tokens_details": {"device": 0, "host": 0, "storage": 0},
+        }
+        for backup, expected in ((12, "complete"), (0, "failed")):
+            with self.subTest(backup=backup), tempfile.TemporaryDirectory() as directory:
+                argv = [
+                    "workload.py",
+                    "--sglang-commit",
+                    "a" * 40,
+                    "--output-dir",
+                    directory,
+                    "--num-trials",
+                    "1",
+                    "--prefix-tokens",
+                    "8",
+                    "--tail-tokens",
+                    "4",
+                    "--evict-request-tokens",
+                    "12",
+                    "--backup-wait",
+                    "0",
+                    "--expected-storage-backend",
+                    "file",
+                    "--expect-mode",
+                    "diagnostic",
+                ]
+                after = (
+                    "sglang:hicache_backup_tokens_total 12\n"
+                    "sglang:evicted_tokens_total 12\n"
+                    "sglang:load_back_tokens_total 0\n"
+                    f"sglang:backuped_tokens_total {backup}\n"
+                )
+                with (
+                    patch("sys.argv", argv),
+                    patch.object(workload, "local_gpu_inventory", return_value=None),
+                    patch.object(workload, "SGLangClient") as client_class,
+                ):
+                    client = client_class.return_value
+                    client.get_json.side_effect = [server, {}]
+                    client.tokenize.return_value = ([1], 128)
+                    client.generate.side_effect = lambda *args: generation.copy()
+                    client.metrics.side_effect = ["", after, after, after]
+                    code = workload.main()
+                record = json.loads(next(Path(directory).glob("*.json")).read_text())
+                self.assertEqual(record["status"], expected)
+                self.assertEqual(code, 0 if expected == "complete" else 1)
+                self.assertTrue(record["trials"][0]["results"]["R"]["l3_diagnostic_miss"])
+
+    def test_storage_dir_requires_localhost(self):
+        args = self._args("--dry-run", "--storage-dir", "/tmp/hicache", "--host", "10.0.0.1")
         with self.assertRaises(ValueError):
             workload.validate_args(args)
 
@@ -359,6 +467,18 @@ class WorkloadTest(unittest.TestCase):
             ),
             "not_backed_up",
         )
+
+    def test_classify_generation_error_does_not_blame_the_cache(self):
+        record = self._failed_record()
+        self.assertEqual(
+            workload.classify_failure(workload.GenerationError("abort"), record), "unknown"
+        )
+
+    def test_classify_counts_pages_written_before_eviction(self):
+        record = self._failed_record()
+        pages = [{"name": "a.bin", "size": 4096}]
+        record["storage_snapshots"] = {"pre_write": [], "post_write": pages, "post_evict": pages}
+        self.assertEqual(workload.classify_failure(RuntimeError("miss"), record), "index_evicted")
 
     def test_classify_index_evicted(self):
         record = self._failed_record()

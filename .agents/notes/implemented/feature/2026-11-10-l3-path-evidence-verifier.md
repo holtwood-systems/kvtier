@@ -62,10 +62,13 @@ Status: implemented
 
 ### validate_results.py
 
+采集与离线核对的共同完成条件、L3 诊断例外见
+[基准完成条件](../bug-fix/2026-12-29-benchmark-completion.md)。
+
 1. `hicache_storage_backend` 移出静态表：与 `args.expected_storage_backend`
    动态比对（None→要求 None；"file"→要求相等）。
-2. R 命中校验改 `host + storage >= floor(prompt_len×min_host_hit_ratio)`，
-   与 workload 语义一致。
+2. L2 的 R 命中校验为 `(host + storage) / prompt_len >= min_host_hit_ratio`。
+   严格 L3 要求 storage 为正，诊断模式会记录未命中。
 3. `expected_storage_backend` 非空且 status=complete 时，必须存在
    `metrics.stage_counters`，且 (a) `backuped_tokens_total` 阶段增量 >0 或
    (b) `storage_snapshots` 含 `.bin` 增长——缺一即拒（"complete 缺路径证据"）。
